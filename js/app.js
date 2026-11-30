@@ -1,0 +1,667 @@
+// LookInsideVR ride engine v1.1 — seated, hands-free, recliner-ready, comfort-first.
+import * as THREE from 'three';
+import { WORLDS } from './worlds.js';
+import { buildDecor, buildGuide, softMat, ENV, NOISE } from './decor.js';
+
+const params = new URLSearchParams(location.search);
+const WORLD = WORLDS[params.get('w')] || WORLDS.body;
+document.title = WORLD.name + ' — LookInsideVR';
+
+/* ---------------- settings (saved per viewer) ---------------- */
+const DEFAULTS = { speed: 0, frame: 1, turn: 1, particles: 1, narrate: 0, auto: 0, tour: 0, mycell: 0 };
+let S = { ...DEFAULTS };
+try { S = { ...DEFAULTS, ...JSON.parse(localStorage.getItem('liv-settings') || '{}') }; } catch (e) {}
+const saveSettings = () => { try { localStorage.setItem('liv-settings', JSON.stringify(S)); } catch (e) {} };
+const SPEEDS = [1.1, 2.0, 3.2];            // meters per second: Gentle / Cruise / Quick
+const SPEED_NAMES = ['Gentle', 'Cruise', 'Quick'];
+const FRAME_BASE = [0.0, 0.45, 0.85];      // comfort frame strength
+const TURN_RATE = [2.4, 1.1];              // how fast the view follows path turns
+const DISP = { organic: 0.9, fiber: 0.45, lava: 1.1, circuit: 0 }[WORLD.pattern];
+const WET = { organic: 0.75, fiber: 0.15, lava: 0.3, circuit: 0.55 }[WORLD.pattern];
+
+/* ---------------- renderer / scene ---------------- */
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local');
+renderer.xr.cameraAutoUpdate = false;
+
+const scene = new THREE.Scene();
+const fogColor = new THREE.Color(WORLD.fog);
+scene.background = fogColor.clone();
+scene.fog = new THREE.FogExp2(fogColor, WORLD.fogDensity);
+ENV.uFog.value.copy(fogColor); ENV.uFogD.value = WORLD.fogDensity;
+
+const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.05, 400);
+// rig = moves along the route. seat = recliner offset so "forward" is wherever you chose to look.
+const rig = new THREE.Group(), seat = new THREE.Group(); scene.add(rig); rig.add(seat); seat.add(camera);
+const uiAnchor = new THREE.Group(); rig.add(uiAnchor);
+
+/* ---------------- path ---------------- */
+const curve = new THREE.CatmullRomCurve3(WORLD.path().map(p => new THREE.Vector3(...p)), true, 'centripetal');
+const L = curve.getLength();
+const N = 3000;
+const frames = curve.computeFrenetFrames(N, true);
+const P = []; for (let i = 0; i <= N; i++) P.push(curve.getPointAt(i / N));
+const wrap = u => ((u % 1) + 1) % 1;
+const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3(), tmpQ = new THREE.Quaternion();
+function frameAt(u, out) {
+  const f = wrap(u) * N, i = Math.floor(f), k = f - i, j = Math.min(i + 1, N);
+  out.pos.lerpVectors(P[i], P[j], k);
+  out.T.lerpVectors(frames.tangents[i], frames.tangents[j], k).normalize();
+  out.N.lerpVectors(frames.normals[i], frames.normals[j], k).normalize();
+  out.B.crossVectors(out.T, out.N).normalize();
+  return out;
+}
+const mkF = () => ({ pos: new THREE.Vector3(), T: new THREE.Vector3(), N: new THREE.Vector3(), B: new THREE.Vector3() });
+const arcDist = (ua, ub) => { const d = Math.abs(wrap(ua) - wrap(ub)); return Math.min(d, 1 - d) * L; };
+
+function gradientTexture(stops) {
+  const w = 256, data = new Uint8Array(w * 4);
+  for (let x = 0; x < w; x++) {
+    const u = x / (w - 1); let a = stops[0], b = stops[stops.length - 1];
+    for (let s = 0; s < stops.length - 1; s++) if (u >= stops[s][0] && u <= stops[s + 1][0]) { a = stops[s]; b = stops[s + 1]; break; }
+    const k = b[0] === a[0] ? 0 : (u - a[0]) / (b[0] - a[0]);
+    const c = new THREE.Color(a[1]).lerp(new THREE.Color(b[1]), k).convertLinearToSRGB();
+    data[x * 4] = c.r * 255; data[x * 4 + 1] = c.g * 255; data[x * 4 + 2] = c.b * 255; data[x * 4 + 3] = 255;
+  }
+  const t = new THREE.DataTexture(data, w, 1); t.colorSpace = THREE.SRGBColorSpace; t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearFilter; t.needsUpdate = true; return t;
+}
+const gradTex = gradientTexture(WORLD.gradient);
+const colorAtU = (() => { const img = gradTex.image.data; return (u, out) => { const x = Math.round(wrap(u) * 255) * 4; return out.setRGB(img[x] / 255, img[x + 1] / 255, img[x + 2] / 255, THREE.SRGBColorSpace); }; })();
+
+/* ---------------- wall shader: bumpy, wet, lit by your own headlamp ---------------- */
+const wallVert = `
+varying vec3 vPos; varying vec3 vN; varying vec3 vLocal; varying float vU; varying vec2 vUv;
+uniform float uA; uniform float uB; uniform float uTime; uniform float uPulse; uniform float uDisp; uniform float uIsTube; uniform float uLen;
+uniform vec3 uHoleA; uniform vec3 uHoleB; uniform float uHoleR;
+${NOISE}
+void main(){
+  vUv=uv; vU=mix(uA,uB,uv.x); vLocal=position;
+  vec4 wp0=modelMatrix*vec4(position,1.0);
+  float n=n3(wp0.xyz*0.22)+0.5*n3(wp0.xyz*0.6);
+  float w = uIsTube>0.5 ? smoothstep(0.0,0.05,uv.x)*smoothstep(1.0,0.95,uv.x)
+                        : smoothstep(uHoleR*1.15,uHoleR*2.4,min(distance(position,uHoleA),distance(position,uHoleB)));
+  float beat = uPulse*(0.5+0.5*sin(uTime*7.33 - vU*uLen*0.45));
+  vec3 p = position + normal*((n*uDisp + beat*0.07)*w);
+  vec4 wp=modelMatrix*vec4(p,1.0); vPos=wp.xyz; vN=normalize(mat3(modelMatrix)*normal);
+  gl_Position=projectionMatrix*viewMatrix*wp;
+}`;
+const wallFrag = `
+varying vec3 vPos; varying vec3 vN; varying vec3 vLocal; varying float vU; varying vec2 vUv;
+uniform sampler2D uGrad; uniform float uTime; uniform int uPattern; uniform vec3 uFog; uniform float uFogD; uniform float uLen; uniform vec3 uAccent;
+uniform float uIsTube; uniform vec3 uHoleA; uniform vec3 uHoleB; uniform float uHoleR; uniform float uWet;
+${NOISE}
+vec3 bump(vec3 N, vec3 p, float h, float k){ vec3 dpx=dFdx(p), dpy=dFdy(p); float hx=dFdx(h), hy=dFdy(h);
+  vec3 r1=cross(dpy,N), r2=cross(N,dpx); float det=dot(dpx,r1); vec3 g=(hx*r1+hy*r2)*sign(det); return normalize(abs(det)*N - k*g); }
+void main(){
+  if(uIsTube<0.5 && (distance(vLocal,uHoleA)<uHoleR || distance(vLocal,uHoleB)<uHoleR)) discard;
+  vec3 base = texture2D(uGrad, vec2(fract(vU),0.5)).rgb;
+  vec3 p = vPos; float d = length(cameraPosition - p); vec3 V = (cameraPosition - p)/d;
+  vec3 N = -normalize(vN);
+  vec2 st = uIsTube>0.5 ? vec2(vU*uLen, vUv.y) : vec2(vLocal.z, atan(vLocal.y,vLocal.x)/6.2832+0.5);
+  vec3 alb; vec3 emis = vec3(0.0); float h;
+  if(uPattern==0){ // living tissue: soft mottling, darker vein network, tiny cell texture
+    float n=fbm(p*0.4+vec3(uTime*0.02)); float v=pow(1.0-abs(2.0*n3(p*0.42+7.0)-1.0),10.0); float c=n3(p*2.6);
+    alb=base*(0.62+0.6*n); alb=mix(alb, base*vec3(0.45,0.16,0.22), v*0.55); alb+=uAccent*0.04*c; h=n*1.3+v*0.25+c*0.12;
+  } else if(uPattern==1){ // wood and plant fiber running along the vessel
+    float f=n3(vec3(st.x*0.35, st.y*70.0, 1.0)); float f2=n3(vec3(st.x*1.5, st.y*210.0, 3.0)); float n=n3(p*0.5);
+    alb=base*(0.62+0.38*f+0.18*f2+0.12*n); h=f+0.45*f2;
+  } else if(uPattern==2){ // dark crust with slowly shifting glowing cracks
+    float n=fbm(p*0.3+vec3(0.0,uTime*0.03,0.0)); float c=pow(1.0-abs(2.0*n-1.0),16.0);
+    alb=vec3(0.16,0.12,0.11)*(0.5+1.0*n3(p*2.0))+base*0.12; emis=uAccent*c*1.6+base*c*0.5; h=n*1.5-c*0.8;
+  } else { // circuit board: solder mask, traces, slow signals sliding along them
+    vec2 g=abs(fract(vec2(st.x*0.25, st.y*12.0))-0.5); float line=1.0-smoothstep(0.0,0.05,min(g.x,g.y));
+    float sig=smoothstep(0.8,1.0,sin(st.x*0.8-uTime*2.0))*line;
+    alb=base*(0.75+0.25*n3(p*3.0)); alb=mix(alb,uAccent*0.8,line*0.7); emis=uAccent*(line*0.12+sig*0.9); h=line*0.5;
+  }
+  N = bump(N, p, h, 0.55);
+  float nv = max(dot(N,V),0.0);
+  float att = 1.0/(1.0+d*d*0.012);
+  vec3 col = alb*(0.3 + (0.22+0.95*nv)*att*1.3);
+  col += vec3(pow(nv,48.0))*uWet*att*1.1;
+  col += alb*pow(1.0-nv,3.0)*0.22 + emis;
+  float fog = 1.0-exp(-uFogD*uFogD*d*d);
+  gl_FragColor = vec4(mix(col,uFog,fog),1.0);
+  #include <colorspace_fragment>
+}`;
+const PATTERN = { organic: 0, fiber: 1, lava: 2, circuit: 3 }[WORLD.pattern];
+const R = WORLD.tubeRadius;
+const wallMat = (a, b, isTube, holeA, holeB) => new THREE.ShaderMaterial({
+  uniforms: { uA: { value: a }, uB: { value: b }, uGrad: { value: gradTex }, uTime: ENV.uTime, uPattern: { value: PATTERN }, uPulse: { value: WORLD.pulse ? 1 : 0 },
+    uFog: ENV.uFog, uFogD: ENV.uFogD, uLen: { value: L }, uAccent: { value: new THREE.Color(WORLD.accent) }, uDisp: { value: DISP }, uWet: { value: WET },
+    uIsTube: { value: isTube ? 1 : 0 }, uHoleA: { value: holeA || new THREE.Vector3(0, 0, 999) }, uHoleB: { value: holeB || new THREE.Vector3(0, 0, 999) }, uHoleR: { value: R * 1.02 } },
+  vertexShader: wallVert, fragmentShader: wallFrag, side: THREE.BackSide });
+
+/* ---------------- tube segments + chambers ---------------- */
+class SubCurve extends THREE.Curve {
+  constructor(a, b) { super(); this.a = a; this.b = b; }
+  getPoint(t, target = new THREE.Vector3()) { return curve.getPointAt(wrap(this.a + (this.b - this.a) * t), target); }
+}
+const stops = WORLD.stops.map((s, i) => ({ ...s, i, u: (i + 0.5) / WORLD.stops.length }));
+const decorUpdates = [], cullables = [], glows = [];
+stops.forEach(s => { s.Rc = s.radius || WORLD.chamberRadius; s.du = (s.Rc * 0.86) / L; });
+for (let i = 0; i < stops.length; i++) {
+  const a = stops[i], b = stops[(i + 1) % stops.length];
+  const ua = a.u + a.du, ub = (b.u - b.du) + (i === stops.length - 1 ? 1 : 0);
+  const geo = new THREE.TubeGeometry(new SubCurve(ua, ub), Math.max(40, Math.round((ub - ua) * L / 1.1)), R, WORLD.radial || 18, false);
+  const mesh = new THREE.Mesh(geo, wallMat(ua, ub, true)); mesh.frustumCulled = false; scene.add(mesh);
+  cullables.push({ obj: mesh, test: u => { let d = wrap(u) - ua; if (d < -0.5) d += 1; return d * L > -80 && (d - (ub - ua)) * L < 80; } });
+}
+const fr = mkF();
+const rimMat = softMat(WORLD.rim, { gloss: 0.5, rimAmt: 0.5 });
+stops.forEach(s => {
+  frameAt(s.u, fr);
+  const holder = new THREE.Group(), g = new THREE.Group(); holder.add(g); g.position.copy(fr.pos);
+  g.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(fr.N, fr.B, fr.T)); g.updateMatrixWorld(true);
+  // openings where the vessel really enters and leaves, so you can see the tunnel ahead
+  const holes = [-1, 1].map(sd => {
+    const uh = s.u + sd * s.Rc / L; frameAt(uh, fr);
+    const local = g.worldToLocal(fr.pos.clone()).normalize().multiplyScalar(s.Rc);
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(R * 1.04, 0.3, 12, 48), rimMat);
+    rim.position.copy(g.localToWorld(local.clone().multiplyScalar(Math.sqrt(s.Rc * s.Rc - R * R) / s.Rc)));
+    rim.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), fr.T); holder.add(rim); return local;
+  });
+  const shell = new THREE.Mesh(new THREE.SphereGeometry(s.Rc, 56, 40), wallMat(s.u, s.u, false, holes[0], holes[1])); shell.frustumCulled = false; g.add(shell);
+  const d = buildDecor(s.gen, { R: s.Rc, tubeR: R, pal: s.pal, seed: s.i * 97 + 13, opts: s.opts });
+  g.add(d.group); if (d.update) decorUpdates.push({ f: d.update, holder });
+  scene.add(holder); s.group = holder; cullables.push({ obj: holder, test: u => arcDist(u, s.u) < 85 });
+});
+(WORLD.events || []).forEach((ev, k) => {
+  frameAt(ev.u, fr); const g = new THREE.Group(); g.position.copy(fr.pos);
+  g.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(fr.N, fr.B, fr.T));
+  const d = buildDecor(ev.gen, { R, tubeR: R, pal: ev.pal, seed: 500 + k });
+  g.add(d.group); if (d.update) decorUpdates.push({ f: d.update, holder: g }); scene.add(g); cullables.push({ obj: g, test: u => arcDist(u, ev.u) < 60 });
+});
+scene.traverse(o => { if (o.userData.glow) glows.push(o); });
+
+/* ---------------- flowing particles ---------------- */
+const particleSets = []; let quality = 1;
+function discProfile(size, steps) {
+  const pts = []; const hh = r => Math.sqrt(Math.max(0, 1 - r * r)) * (0.21 + 2.0 * r * r - 1.12 * r ** 4) * 0.5;
+  for (let i = 0; i <= steps; i++) { const r = i / steps; pts.push(new THREE.Vector2(r * size, hh(r) * size)); }
+  for (let i = steps; i >= 0; i--) { const r = i / steps; pts.push(new THREE.Vector2(r * size + 0.0001, -hh(r) * size)); }
+  return pts;
+}
+function particleGeo(type, size) {
+  if (type === 'rbc') return new THREE.LatheGeometry(discProfile(size, 10), 16);   // true biconcave disc
+  if (type === 'box') return new THREE.BoxGeometry(size, size, size);
+  if (type === 'ico') return new THREE.IcosahedronGeometry(size, 0);
+  if (type === 'drop') { const g = new THREE.SphereGeometry(size, 14, 10); g.scale(1, 1.25, 1); return g; }
+  return new THREE.SphereGeometry(size, 12, 8);
+}
+const particleMat = def => softMat(def.colorByU ? 0xffffff : (def.color || 0xffffff), { gloss: def.type === 'rbc' ? 0.5 : 0.4, shine: 28, rim: def.colorByU ? 0xff5a5a : (def.color || 0xffffff),
+  rimAmt: def.colorByU ? 0.3 : 0.55, emis: (def.emissiveIntensity || 0) >= 1 ? 0.9 : 0.04, opacity: def.opacity || 1, flat: def.type === 'box' || def.type === 'ico' });
+const WINDOW_BACK = 28, WINDOW_FWD = 70, WINDOW = WINDOW_BACK + WINDOW_FWD;
+function buildParticles() {
+  particleSets.forEach(ps => { scene.remove(ps.mesh); ps.mesh.geometry.dispose(); ps.mesh.material.dispose(); });
+  particleSets.length = 0;
+  WORLD.particles.forEach(def => {
+    const count = Math.round(def.count * (S.particles ? 1 : 0.4));
+    const mesh = new THREE.InstancedMesh(particleGeo(def.type, def.size), particleMat(def), count); mesh.frustumCulled = false;
+    const items = [];
+    for (let i = 0; i < count; i++) {
+      items.push({ d: Math.random() * WINDOW - WINDOW_BACK, r: R * (0.34 + Math.random() * 0.5), a: Math.random() * Math.PI * 2,
+        v: 0.85 + Math.random() * 0.35, spin: new THREE.Vector3(Math.random(), Math.random(), Math.random()).normalize(), ang: Math.random() * 6, sp: 0.3 + Math.random() * 0.7 });
+      mesh.setColorAt(i, new THREE.Color(0xffffff));
+    }
+    scene.add(mesh); particleSets.push({ def, mesh, items, full: count });
+  });
+  applyQuality();
+}
+function applyQuality() { particleSets.forEach(ps => ps.mesh.count = Math.max(8, Math.round(ps.full * quality))); glows.forEach(g => g.visible = quality > 0.5); }
+const pm = new THREE.Matrix4(), pq = new THREE.Quaternion(), ps3 = new THREE.Vector3(1, 1, 1), pp = new THREE.Vector3(), pcol = new THREE.Color(), pf = mkF();
+function updateParticles(dt, riderS, flow) {
+  particleSets.forEach(set => {
+    const { def, mesh, items } = set, n = mesh.count;
+    for (let i = 0; i < n; i++) {
+      const it = items[i];
+      it.d += (flow * it.v * (def.flowMul ?? 1) - riderVel) * dt;
+      if (it.d < -WINDOW_BACK) it.d += WINDOW; else if (it.d > WINDOW_FWD) it.d -= WINDOW;
+      const u = (riderS + it.d) / L; frameAt(u, pf);
+      const rr = Math.abs(it.d) < 4.5 ? Math.max(it.r, R * 0.78) : it.r;   // clear bubble around the rider
+      pp.copy(pf.pos).addScaledVector(pf.N, Math.cos(it.a) * rr).addScaledVector(pf.B, Math.sin(it.a) * rr);
+      it.ang += it.sp * dt; pq.setFromAxisAngle(it.spin, it.ang); pm.compose(pp, pq, ps3); mesh.setMatrixAt(i, pm);
+      if (def.colorByU) { colorAtU(u, pcol); mesh.setColorAt(i, pcol); }
+    }
+    mesh.instanceMatrix.needsUpdate = true; if (def.colorByU && mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  });
+}
+/* optional: see your own cell just below your view */
+const d0 = WORLD.particles[0];
+const myCell = new THREE.Mesh(particleGeo(d0.type, 0.2), particleMat(d0)); myCell.position.set(0, -0.36, -1.2); myCell.renderOrder = 5; rig.add(myCell);
+
+/* ---------------- comfort frame: a soft cell-membrane edge, measured in viewing angle ---------------- */
+const frameMat = new THREE.ShaderMaterial({ transparent: true, depthTest: false, depthWrite: false, side: THREE.BackSide,
+  uniforms: { uStrength: { value: 0.4 }, uColor: { value: new THREE.Color(WORLD.membrane) }, uTime: ENV.uTime },
+  vertexShader: `varying vec3 vDir; void main(){ vDir=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: `varying vec3 vDir; uniform float uStrength; uniform vec3 uColor; uniform float uTime;
+  void main(){ vec3 dd=normalize(vDir); float ang=acos(clamp(-dd.z,-1.0,1.0));
+    float inner=mix(1.05,0.5,uStrength); float a=smoothstep(inner, inner+0.26, ang);
+    float az=atan(dd.y,dd.x); float wob=0.5+0.25*sin(az*9.0+uTime*0.4)+0.25*sin(az*23.0-uTime*0.3);
+    gl_FragColor=vec4(uColor*(0.5+0.4*wob), a*clamp(uStrength*1.3,0.0,0.97));
+    #include <colorspace_fragment>
+  }` });
+const comfortFrame = new THREE.Mesh(new THREE.SphereGeometry(0.5, 32, 20), frameMat); comfortFrame.renderOrder = 999; comfortFrame.frustumCulled = false; camera.add(comfortFrame);
+
+/* ---------------- gaze reticle with dwell ring ---------------- */
+const DWELL = 1.1;
+const reticleMat = new THREE.ShaderMaterial({ transparent: true, depthTest: false, depthWrite: false,
+  uniforms: { uProg: { value: 0 }, uHover: { value: 0 } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: `varying vec2 vUv; uniform float uProg; uniform float uHover;
+  void main(){ vec2 p=vUv*2.0-1.0; float r=length(p); float ang=atan(-p.x,p.y)/6.2831853+0.5;
+    float dot_ = 1.0-smoothstep(0.12,0.18,r);
+    float ring = smoothstep(0.62,0.68,r)*(1.0-smoothstep(0.86,0.92,r));
+    float filled = step(ang, uProg);
+    vec3 col = mix(vec3(1.0), vec3(0.2,1.0,0.85), filled);
+    float a = max(dot_*0.95, ring*(uHover>0.5 ? (0.35+0.65*filled) : 0.0));
+    gl_FragColor=vec4(col,a); }` });
+const reticle = new THREE.Mesh(new THREE.PlaneGeometry(0.06, 0.06), reticleMat);
+reticle.position.z = -1.4; reticle.renderOrder = 1000; camera.add(reticle);
+
+/* ---------------- canvas UI ---------------- */
+const interactives = [];
+const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, Inter, Arial, sans-serif';
+function canvasPanel(wM, hM, pxW, pxH) {
+  const cv = document.createElement('canvas'); cv.width = pxW; cv.height = pxH;
+  const ctx = cv.getContext('2d'); const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(wM, hM), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, depthTest: false, fog: false, toneMapped: false }));
+  mesh.renderOrder = 10;
+  return { cv, ctx, tex, mesh };
+}
+function wrapText(ctx, text, x, y, maxW, lh, maxLines = 99) {
+  const words = text.split(' '); let line = ''; let lines = 0;
+  for (let i = 0; i < words.length; i++) {
+    const test = line ? line + ' ' + words[i] : words[i];
+    if (ctx.measureText(test).width > maxW && line) { ctx.fillText(line, x, y); y += lh; line = words[i]; if (++lines >= maxLines) return y; }
+    else line = test;
+  }
+  if (line) { ctx.fillText(line, x, y); y += lh; }
+  return y;
+}
+function rr(ctx, x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+const ACC = WORLD.uiAccent;
+class Button {
+  constructor(label, w, h, onSelect) {
+    this.label = label; this.onSelect = onSelect; this.hover = false; this.selected = false;
+    const scale = 360; this.p = canvasPanel(w, h, Math.round(w * scale), Math.round(h * scale));
+    this.mesh = this.p.mesh; this.mesh.renderOrder = 20; this.mesh.userData.button = this; this.draw(); interactives.push(this);
+  }
+  setLabel(l) { if (l !== this.label) { this.label = l; this.draw(); } }
+  draw() {
+    const { ctx, cv } = this.p; const W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+    rr(ctx, 4, 4, W - 8, H - 8, 8);
+    ctx.fillStyle = this.selected ? ACC : (this.hover ? '#ffffff' : 'rgba(255,255,255,0.92)'); ctx.fill();
+    ctx.lineWidth = 6; ctx.strokeStyle = this.hover ? ACC : 'rgba(20,30,50,0.25)'; ctx.stroke();
+    ctx.fillStyle = this.selected ? '#ffffff' : '#132036';
+    let fs = Math.round(H * 0.42); ctx.font = `700 ${fs}px ${FONT}`;
+    while (ctx.measureText(this.label).width > W - 24 && fs > 10) { fs -= 2; ctx.font = `700 ${fs}px ${FONT}`; }
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(this.label, W / 2, H / 2 + 2);
+    this.p.tex.needsUpdate = true;
+  }
+  setHover(h) { if (h !== this.hover) { this.hover = h; this.draw(); this.mesh.scale.setScalar(h ? 1.06 : 1); } }
+  setSelected(s) { if (s !== this.selected) { this.selected = s; this.draw(); } }
+}
+
+/* info panel */
+const info = canvasPanel(1.7, 0.98, 1360, 784);
+info.mesh.position.set(0, 0.12, -2.05); uiAnchor.add(info.mesh);
+const infoButtons = new THREE.Group(); uiAnchor.add(infoButtons);
+function layoutRow(group, buttons, y, z, gap = 0.04) {
+  group.clear();
+  const total = buttons.reduce((s, b) => s + b.mesh.geometry.parameters.width, 0) + gap * (buttons.length - 1);
+  let x = -total / 2;
+  buttons.forEach(b => { const w = b.mesh.geometry.parameters.width; b.mesh.position.set(x + w / 2, y, z); x += w + gap; group.add(b.mesh); });
+}
+function drawInfo({ kicker, title, body, footer, page }) {
+  const { ctx, cv } = info; const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  rr(ctx, 6, 6, W - 12, H - 12, 18); ctx.fillStyle = 'rgba(250,252,255,0.96)'; ctx.fill();
+  ctx.lineWidth = 8; ctx.strokeStyle = ACC; ctx.stroke();
+  ctx.fillStyle = ACC; ctx.fillRect(6, 6, W - 12, 16);
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = ACC; ctx.font = `800 34px ${FONT}`; ctx.fillText((kicker || '').toUpperCase(), 60, 92);
+  ctx.fillStyle = '#0f1b2e'; ctx.font = `800 64px ${FONT}`; let y = wrapText(ctx, title || '', 60, 168, W - 120, 70, 2);
+  ctx.fillStyle = '#1d2b44'; ctx.font = `500 48px ${FONT}`; y = wrapText(ctx, body || '', 60, y + 30, W - 120, 62, 6);
+  if (footer) { ctx.fillStyle = '#5a3fa8'; ctx.font = `italic 600 36px ${FONT}`; wrapText(ctx, footer, 60, H - 92, W - 260, 44, 2); }
+  if (page) { ctx.textAlign = 'right'; ctx.fillStyle = '#6b7890'; ctx.font = `700 32px ${FONT}`; ctx.fillText(page, W - 60, H - 48); }
+  info.tex.needsUpdate = true;
+}
+function showInfo(v) { info.mesh.visible = v; infoButtons.visible = v; guide.visible = v; }
+
+/* toast: short messages that float above your view */
+const toastP = canvasPanel(1.0, 0.24, 1000, 240); toastP.mesh.position.set(0, 0.6, -1.9); toastP.mesh.visible = false; uiAnchor.add(toastP.mesh); let toastT = 0;
+function toast(title, sub = '', secs = 4) {
+  const { ctx, cv } = toastP; ctx.clearRect(0, 0, cv.width, cv.height); rr(ctx, 4, 4, cv.width - 8, cv.height - 8, 14);
+  ctx.fillStyle = 'rgba(255,255,255,0.94)'; ctx.fill(); ctx.lineWidth = 6; ctx.strokeStyle = ACC; ctx.stroke(); ctx.textAlign = 'center';
+  let fs = 64; ctx.font = `800 ${fs}px ${FONT}`; while (ctx.measureText(title).width > cv.width - 60 && fs > 30) { fs -= 4; ctx.font = `800 ${fs}px ${FONT}`; }
+  ctx.fillStyle = '#0f1b2e'; ctx.fillText(title, cv.width / 2, sub ? 104 : 142);
+  if (sub) { fs = 38; ctx.font = `600 ${fs}px ${FONT}`; while (ctx.measureText(sub).width > cv.width - 60 && fs > 22) { fs -= 2; ctx.font = `600 ${fs}px ${FONT}`; } ctx.fillStyle = '#33415c'; ctx.fillText(sub, cv.width / 2, 172); }
+  toastP.tex.needsUpdate = true; toastP.mesh.visible = true; toastT = secs;
+}
+
+/* guide character */
+const guide = buildGuide(WORLD.guide);
+guide.position.set(-1.12, 0.42, -1.95); uiAnchor.add(guide);
+
+/* HUD bar: glance down to use it (easy from a recliner) */
+const hud = new THREE.Group(); hud.position.set(0, -0.62, -1.25); hud.rotation.x = -0.55; uiAnchor.add(hud);
+const hudPlay = new Button('Pause', 0.24, 0.1, () => togglePause());
+const hudSpeed = new Button('Speed: ' + SPEED_NAMES[S.speed], 0.32, 0.1, () => { S.speed = (S.speed + 1) % 3; saveSettings(); syncSettingsUI(); });
+const hudSettings = new Button('Settings', 0.26, 0.1, () => openSettings());
+const hudMap = new Button('Map', 0.17, 0.1, () => { mapPanel.mesh.visible = !mapPanel.mesh.visible; hudMap.setSelected(mapPanel.mesh.visible); });
+const hudCenter = new Button('Recenter', 0.26, 0.1, () => startRecenter());
+let exitArm = 0, exitNeedLeave = false;   // exit takes two separate looks, so a resting gaze can never end the ride
+const hudExit = new Button('Exit', 0.22, 0.1, () => { if (exitArm > 0 && !exitNeedLeave) exitRide(); else if (exitArm <= 0) { exitArm = 6; exitNeedLeave = true; hudExit.setLabel('Look again'); hudExit.setSelected(true); } });
+layoutRow(hud, [hudPlay, hudSpeed, hudSettings, hudMap, hudCenter, hudExit], 0, 0, 0.025);
+
+/* map panel */
+const mapPanel = canvasPanel(0.95, 0.95, 640, 640);
+mapPanel.mesh.position.set(1.5, 0.12, -1.6); mapPanel.mesh.rotation.y = -0.6; mapPanel.mesh.visible = false; uiAnchor.add(mapPanel.mesh);
+function drawMap(u) {
+  const { ctx, cv } = mapPanel; const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H); rr(ctx, 4, 4, W - 8, H - 8, 16); ctx.fillStyle = 'rgba(250,252,255,0.94)'; ctx.fill(); ctx.lineWidth = 6; ctx.strokeStyle = ACC; ctx.stroke();
+  ctx.fillStyle = '#0f1b2e'; ctx.font = `800 34px ${FONT}`; ctx.textAlign = 'left'; ctx.fillText('Where you are', 30, 56);
+  ctx.save(); ctx.translate(40, 80); const s = W - 80; WORLD.map.draw(ctx, s, H - 120);
+  const pts = WORLD.map.route; ctx.strokeStyle = ACC; ctx.lineWidth = 5; ctx.setLineDash([10, 8]); ctx.beginPath();
+  pts.forEach((p, i) => i ? ctx.lineTo(p[0] * s, p[1] * (H - 120)) : ctx.moveTo(p[0] * s, p[1] * (H - 120))); ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
+  stops.forEach((st, i) => { const m = WORLD.map.stops[i]; ctx.fillStyle = i === currentStop ? ACC : '#1d2b44'; ctx.beginPath(); ctx.arc(m[0] * s, m[1] * (H - 120), 9, 0, 7); ctx.fill(); });
+  const n = stops.length; const f = wrap(u) * n - 0.5; const i0 = ((Math.floor(f) % n) + n) % n, i1 = (i0 + 1) % n, k = f - Math.floor(f);
+  const a = WORLD.map.stops[i0], b = WORLD.map.stops[i1];
+  const mx = (a[0] + (b[0] - a[0]) * k) * s, my = (a[1] + (b[1] - a[1]) * k) * (H - 120);
+  ctx.fillStyle = '#ff2d6f'; ctx.beginPath(); ctx.arc(mx, my, 15, 0, 7); ctx.fill(); ctx.lineWidth = 5; ctx.strokeStyle = '#fff'; ctx.stroke();
+  ctx.restore();
+  mapPanel.tex.needsUpdate = true;
+}
+
+/* ---------------- audio (all generated in code) ---------------- */
+let AC = null, master, whooshGain;
+function startAudio() {
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
+  master = AC.createGain(); master.gain.value = 0.55; master.connect(AC.destination);
+  const len = AC.sampleRate * 2, buf = AC.createBuffer(1, len, AC.sampleRate), d = buf.getChannelData(0);
+  let last = 0; for (let i = 0; i < len; i++) { last = last * 0.97 + (Math.random() * 2 - 1) * 0.03; d[i] = last * 3; }
+  const src = AC.createBufferSource(); src.buffer = buf; src.loop = true;
+  const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = WORLD.audio.whoosh;
+  whooshGain = AC.createGain(); whooshGain.gain.value = 0.25; src.connect(lp).connect(whooshGain).connect(master); src.start();
+  [1, 1.5].forEach((m, i) => { const o = AC.createOscillator(); o.type = 'sine'; o.frequency.value = WORLD.audio.drone * m; const g = AC.createGain(); g.gain.value = i ? 0.02 : 0.05; o.connect(g).connect(master); o.start(); });
+}
+function tone(freq, dur, vol = 0.2, type = 'sine', slide = 0) {
+  if (!AC) return; const t = AC.currentTime; const o = AC.createOscillator(); const g = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t); if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(20, freq + slide), t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.015); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(master); o.start(t); o.stop(t + dur + 0.05);
+}
+let beatT = 0, sparkT = 0;
+const PENTA = [262, 294, 330, 392, 440, 523, 587];
+function audioTick(dt) {
+  if (!AC) return;
+  whooshGain.gain.value += ((0.08 + Math.min(1, riderVel / 4) * 0.35) - whooshGain.gain.value) * Math.min(1, dt * 2);
+  if (WORLD.audio.heartbeat) { beatT += dt; if (beatT > 0.857) { beatT = 0; tone(58, 0.16, 0.5, 'sine', -18); setTimeout(() => tone(52, 0.14, 0.35, 'sine', -14), 230); } }
+  sparkT -= dt;
+  if (sparkT < 0) {
+    sparkT = 1.5 + Math.random() * 3; const k = WORLD.audio.sparkle;
+    if (k === 'chime') tone(PENTA[(Math.random() * 7) | 0] * 2, 1.4, 0.05, 'triangle');
+    else if (k === 'bubble') tone(180 + Math.random() * 160, 0.25, 0.08, 'sine', 300);
+    else if (k === 'bleep') tone(880 + ((Math.random() * 4) | 0) * 220, 0.09, 0.04, 'square');
+  }
+}
+const click = () => tone(1200, 0.05, 0.08, 'triangle');
+function speak(text) {
+  if (!S.narrate || !('speechSynthesis' in window)) return;
+  try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.rate = 0.98; speechSynthesis.speak(u); } catch (e) {}
+}
+const hush = () => { if ('speechSynthesis' in window) try { speechSynthesis.cancel(); } catch (e) {} };
+
+/* ---------------- ride state ---------------- */
+let state = 'intro';      // intro | ride | stop | settings | lap
+let prevState = 'intro';
+let paused = false;
+let riderS = (stops[0].u - stops[0].du - 0.02) * L; if (riderS < 0) riderS += L;
+let riderVel = 0;
+let currentStop = -1, factIndex = 0, nextStopIdx = 0, stopTimer = 0, lapTime = 0, recenterT = -1, autoRecenterT = -1;
+const riderF = mkF(), targetQ = new THREE.Quaternion(), UP = new THREE.Vector3(0, 1, 0);
+// the view only ever turns left/right with the route (never tilts or rolls) — much easier on the stomach
+const riderTargetQuat = (u, out) => { frameAt(u, riderF); return out.setFromAxisAngle(UP, Math.atan2(-riderF.T.x, -riderF.T.z)); };
+
+const btnPrev = new Button('Back', 0.3, 0.12, () => { if (factIndex > 0) { factIndex--; renderStop(); } });
+const btnNext = new Button('Next fact', 0.38, 0.12, () => { const s = stops[currentStop]; if (factIndex < s.facts.length - 1) { factIndex++; renderStop(); } else continueRide(); });
+const btnRead = new Button('Read aloud', 0.38, 0.12, () => { const was = S.narrate; S.narrate = 1; speak(currentText()); S.narrate = was; if (!('speechSynthesis' in window)) toast('Read aloud is not available', 'This browser has no built-in voice'); });
+const btnGo = new Button('Continue ride', 0.46, 0.12, () => continueRide());
+const btnStart = new Button('Start the ride', 0.56, 0.14, () => beginRide());
+const btnIntroSettings = new Button('Comfort settings', 0.5, 0.14, () => openSettings());
+const btnIntroCenter = new Button('Recenter', 0.36, 0.14, () => startRecenter());
+
+function currentText() { const s = stops[currentStop]; return s ? s.title + '. ' + s.facts[factIndex] : ''; }
+function faceHead() {   // swing the panels to wherever the rider is looking
+  camera.getWorldQuaternion(tmpQ); const local = rig.quaternion.clone().invert().multiply(tmpQ);
+  uiAnchor.rotation.y = new THREE.Euler().setFromQuaternion(local, 'YXZ').y;
+}
+/* Recliner recenter: makes "straight ahead" (ride direction, panels, menu) match where you are looking,
+   even if you are leaned all the way back. */
+function recenterNow() {
+  if (renderer.xr.isPresenting) {
+    const e = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
+    seat.quaternion.setFromEuler(new THREE.Euler(e.x, e.y, 0, 'YXZ')).invert();
+    seat.position.copy(camera.position).applyQuaternion(seat.quaternion).negate();
+  } else { yaw = pitch = 0; camera.rotation.set(0, 0, 0); seat.quaternion.identity(); seat.position.set(0, 0, 0); }
+  uiAnchor.rotation.y = 0;
+}
+function startRecenter() { recenterT = 3; toast('Look where you want "forward"', 'Recentering in 3…', 1.2); }
+
+function showIntro() {
+  state = 'intro'; showInfo(true);
+  drawInfo({ kicker: 'LookInsideVR · ' + WORLD.short, title: WORLD.introTitle, body: WORLD.introBody + ' Look at any button for a moment to choose it. No controllers needed.', footer: WORLD.guide.name + ': ' + WORLD.introFun, page: '' });
+  layoutRow(infoButtons, [btnIntroSettings, btnIntroCenter, btnStart], -0.55, -2.0, 0.05);
+}
+function beginRide() { state = 'ride'; showInfo(false); nextStopIdx = 0; faceHead(); toast('Glance down for the menu', 'Pause · Speed · Settings · Map · Recenter · Exit', 6); }
+function arriveStop(i) {
+  state = 'stop'; currentStop = i; factIndex = 0; riderVel = 0; stopTimer = 0; faceHead(); renderStop(); showInfo(true);
+  speak(currentText()); tone(660, 0.18, 0.12, 'triangle'); setTimeout(() => tone(880, 0.22, 0.1, 'triangle'), 140);
+}
+function renderStop() {
+  const s = stops[currentStop];
+  drawInfo({ kicker: `Stop ${currentStop + 1} of ${stops.length}`, title: s.title, body: s.facts[factIndex], footer: WORLD.guide.name + ': ' + s.fun, page: `Fact ${factIndex + 1} of ${s.facts.length}` });
+  btnNext.setLabel(factIndex < s.facts.length - 1 ? 'Next fact' : 'Done');
+  layoutRow(infoButtons, [btnPrev, btnNext, btnRead, btnGo], -0.55, -2.0, 0.05);
+  if (factIndex) speak(s.facts[factIndex]);
+}
+function continueRide() { state = 'ride'; showInfo(false); nextStopIdx = (currentStop + 1) % stops.length; hush(); }
+function togglePause() { paused = !paused; hudPlay.setLabel(paused ? 'Play' : 'Pause'); hudPlay.setSelected(paused); }
+
+/* settings panel */
+const settingsGroup = new THREE.Group(); settingsGroup.visible = false; uiAnchor.add(settingsGroup);
+const setRows = [];
+function optRow(label, key, names) {
+  const btns = names.map((n, idx) => new Button(n, 0.34, 0.1, () => { S[key] = idx; saveSettings(); if (key === 'particles') buildParticles(); syncSettingsUI(); }));
+  setRows.push({ label, key, btns });
+}
+optRow('Speed', 'speed', ['Gentle', 'Cruise', 'Quick']);
+optRow('Comfort frame', 'frame', ['Off', 'Light', 'Strong']);
+optRow('Turn smoothing', 'turn', ['Normal', 'Extra']);
+optRow('Particles', 'particles', ['Fewer', 'Normal']);
+optRow('Narration', 'narrate', ['Off', 'On']);
+optRow('Auto-continue', 'auto', ['Off', 'On']);
+optRow('Tour style', 'tour', ['Stop at each', 'Just ride']);
+optRow('See my ' + (WORLD.id === 'body' ? 'cell' : 'self'), 'mycell', ['Hidden', 'Show']);
+const ROW_H = 0.115, SET_TOP = 0.5;
+const setLabels = canvasPanel(0.62, ROW_H * setRows.length, 620, 115 * setRows.length);
+const btnLap = WORLD.lap ? new Button('60-second real-speed lap (fast!)', 0.78, 0.11, () => startLap()) : null;
+const btnClose = new Button('Close settings', 0.46, 0.11, () => closeSettings());
+function layoutSettings() {
+  settingsGroup.clear();
+  setLabels.mesh.position.set(-0.82, SET_TOP - ROW_H * (setRows.length - 1) / 2, -2.0); settingsGroup.add(setLabels.mesh);
+  const { ctx, cv } = setLabels; ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.fillStyle = '#ffffff'; ctx.textAlign = 'right'; ctx.font = `800 50px ${FONT}`; ctx.shadowColor = 'rgba(0,0,0,0.75)'; ctx.shadowBlur = 10;
+  setRows.forEach((r, i) => ctx.fillText(r.label, cv.width - 16, 115 * i + 74));
+  setLabels.tex.needsUpdate = true;
+  setRows.forEach((r, i) => r.btns.forEach((b, j) => { b.mesh.position.set(-0.28 + j * 0.37, SET_TOP - i * ROW_H, -2.0); settingsGroup.add(b.mesh); }));
+  const g2 = new THREE.Group(); settingsGroup.add(g2);
+  layoutRow(g2, [btnLap, btnClose].filter(Boolean), SET_TOP - setRows.length * ROW_H - 0.03, -2.0, 0.05);
+}
+function syncSettingsUI() {
+  setRows.forEach(r => r.btns.forEach((b, j) => b.setSelected(S[r.key] === j)));
+  hudSpeed.setLabel('Speed: ' + SPEED_NAMES[S.speed]); myCell.visible = !!S.mycell;
+}
+function openSettings() {
+  if (state === 'settings' || state === 'lap') return;
+  prevState = state; state = 'settings'; showInfo(false); faceHead(); layoutSettings(); syncSettingsUI(); settingsGroup.visible = true;
+}
+function closeSettings() {
+  settingsGroup.visible = false; state = prevState;
+  if (state === 'intro') showIntro(); else if (state === 'stop') { renderStop(); showInfo(true); }
+}
+function startLap() { settingsGroup.visible = false; state = 'lap'; lapTime = 0; showInfo(false); }
+
+/* ---------------- exit / XR session ---------------- */
+function exitRide() { hush(); const s = renderer.xr.getSession(); if (s) s.end(); else location.href = WORLD.page; }
+const overlay = document.getElementById('overlay');
+const vrBtn = document.getElementById('enter-vr');
+const screenBtn = document.getElementById('play-screen');
+const note = document.getElementById('xr-note');
+document.getElementById('world-name').textContent = WORLD.name;
+document.getElementById('world-blurb').textContent = WORLD.blurb;
+async function setupXR() {
+  if (navigator.xr && navigator.xr.isSessionSupported) {
+    try { if (await navigator.xr.isSessionSupported('immersive-vr')) { vrBtn.disabled = false; vrBtn.textContent = 'Enter VR'; note.textContent = 'Headset detected. Get comfortable first (recliner welcome), then tap Enter VR.'; return; } } catch (e) {}
+  }
+  vrBtn.disabled = true; vrBtn.textContent = 'VR needs a headset';
+  note.textContent = 'Open this page in the Meta Quest Browser to ride in VR. You can also play right here on screen.';
+}
+setupXR();
+vrBtn.addEventListener('click', async () => {
+  startAudio();
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['hand-tracking'] });
+    await renderer.xr.setSession(session);
+    try { renderer.xr.setFoveation(1); } catch (e) {}
+    overlay.hidden = true; camera.rotation.set(0, 0, 0); autoRecenterT = 1.5; exitArm = 0;
+    session.addEventListener('end', () => { overlay.hidden = false; seat.quaternion.identity(); seat.position.set(0, 0, 0); camera.position.set(0, 0, 0); camera.rotation.set(0, 0, 0); yaw = pitch = 0; });
+    session.addEventListener('select', () => { if (hovered) activate(hovered); });
+    session.addEventListener('visibilitychange', () => { if (session.visibilityState !== 'visible' && !paused) togglePause(); });
+  } catch (e) { note.textContent = 'Could not start VR: ' + e.message; }
+});
+screenBtn.addEventListener('click', () => { startAudio(); overlay.hidden = true; });
+document.getElementById('back-btn').addEventListener('click', () => { overlay.hidden = false; });
+
+/* desktop / phone look controls */
+let dragging = false, lx = 0, ly = 0, yaw = 0, pitch = 0, moved = 0;
+const mouse = new THREE.Vector2(); let mouseActive = false;
+canvas.addEventListener('pointerdown', e => { dragging = true; lx = e.clientX; ly = e.clientY; moved = 0; });
+addEventListener('pointerup', e => {
+  if (dragging && moved < 6) { setMouse(e); const hit = pick(true); if (hit) { exitNeedLeave = false; activate(hit); } }
+  dragging = false;
+});
+addEventListener('pointermove', e => {
+  setMouse(e);
+  if (!dragging || renderer.xr.isPresenting) return;
+  const dx = e.clientX - lx, dy = e.clientY - ly; moved += Math.abs(dx) + Math.abs(dy); lx = e.clientX; ly = e.clientY;
+  yaw -= dx * 0.0042; pitch = Math.max(-1.2, Math.min(1.2, pitch - dy * 0.0042));
+  camera.rotation.set(pitch, yaw, 0, 'YXZ');
+});
+function setMouse(e) { mouse.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1); mouseActive = e.pointerType === 'mouse'; }
+addEventListener('keydown', e => { if (e.code === 'Space') togglePause(); if (e.code === 'Escape') overlay.hidden = false; });
+addEventListener('resize', () => { if (renderer.xr.isPresenting) return; camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+/* ---------------- picking ---------------- */
+const ray = new THREE.Raycaster(); const camPos = new THREE.Vector3(), camDir = new THREE.Vector3();
+let hovered = null, dwell = 0, dwellNeed = DWELL;
+function visibleDeep(o) { while (o) { if (!o.visible) return false; o = o.parent; } return true; }
+function pick(useMouse) {
+  if (useMouse && !renderer.xr.isPresenting) ray.setFromCamera(mouse, camera);
+  else { camera.getWorldPosition(camPos); camera.getWorldDirection(camDir); ray.set(camPos, camDir); }
+  const hits = ray.intersectObjects(interactives.filter(b => visibleDeep(b.mesh)).map(b => b.mesh), false);
+  return hits.length ? hits[0].object.userData.button : null;
+}
+function activate(b) { click(); dwell = 0; dwellNeed = DWELL * 2; b.onSelect(); }   // staring at one button repeats slowly, never rapidly
+
+/* ---------------- main loop ---------------- */
+const clock = new THREE.Clock(); let mapTimer = 0, cullTimer = 0, slowT = 0, fpsAvg = 72, lapShown = -1;
+const SHOW_FPS = params.has('fps'); let fpsT = 0; const adaptive = !params.has('noadapt');
+buildParticles(); showIntro(); syncSettingsUI();
+renderer.setAnimationLoop(() => {
+  const rawDt = Math.min(0.25, clock.getDelta()), dt = Math.min(0.05, rawDt);
+  ENV.uTime.value += dt;
+
+  // movement
+  let target = 0;
+  if (!paused) {
+    if (state === 'ride') {
+      target = SPEEDS[S.speed];
+      const st = stops[nextStopIdx]; let remain = st.u * L - riderS; if (remain < -L / 2) remain += L; if (remain > L / 2) remain -= L;
+      if (S.tour === 1) {          // just ride: drift through each stop without stopping
+        if (remain < st.Rc) target = Math.min(target, 1.3);
+        if (remain < 0.3) { currentStop = nextStopIdx; nextStopIdx = (nextStopIdx + 1) % stops.length; toast(st.title, st.facts[0], 9); speak(st.title + '. ' + st.facts[0]); }
+      } else {
+        if (remain < 9) target = Math.min(target, Math.max(0.22, remain * 0.32));
+        if (remain < 0.08) { riderS = st.u * L; arriveStop(nextStopIdx); target = 0; }
+      }
+    } else if (state === 'lap') {
+      target = L / 60; lapTime += dt; const sec = Math.max(0, Math.ceil(60 - lapTime));
+      if (sec !== lapShown) { lapShown = sec; toast(`Real-speed lap: ${sec}s`, 'About how long one full loop takes at rest', 2); }
+      if (lapTime >= 60) {
+        state = 'stop'; riderVel = 0; const uNow = wrap(riderS / L); let best = 0; for (let i = 0; i < stops.length; i++) if (stops[i].u > uNow) { best = i; break; }
+        currentStop = (best - 1 + stops.length) % stops.length;
+        drawInfo({ kicker: 'Lap complete', title: 'You just did a full lap in 60 seconds', body: WORLD.lapDone, footer: WORLD.guide.name + ': Whew. Again? Maybe slower this time.', page: '' });
+        layoutRow(infoButtons, [btnGo], -0.55, -2.0); showInfo(true); faceHead();
+      }
+    } else if (state === 'stop' && S.auto) { stopTimer += dt; if (stopTimer > 22) { stopTimer = 0; const s = stops[currentStop]; if (factIndex < s.facts.length - 1) { factIndex++; renderStop(); } else continueRide(); } }
+  }
+  // short, quick speed changes (long accelerations cause discomfort)
+  riderVel += (target - riderVel) * Math.min(1, dt * (target > riderVel ? 2.6 : 3.4));
+  riderS = (riderS + riderVel * dt + L) % L;
+  const u = riderS / L;
+  frameAt(u, riderF); rig.position.copy(riderF.pos);
+  riderTargetQuat(u + 0.004, targetQ);
+  rig.quaternion.slerp(targetQ, Math.min(1, dt * TURN_RATE[S.turn]));
+  rig.updateMatrixWorld(true);
+  if (renderer.xr.isPresenting) renderer.xr.updateCamera(camera);
+
+  // timers: recenter countdown, exit confirm, toast
+  if (autoRecenterT > 0) { autoRecenterT -= rawDt; if (autoRecenterT <= 0) recenterNow(); }
+  if (recenterT > 0) { const before = Math.ceil(recenterT); recenterT -= rawDt; const now = Math.ceil(recenterT);
+    if (recenterT <= 0) { recenterNow(); toast('Centered', 'Sit back and enjoy the ride', 2.5); } else if (now !== before) toast('Look where you want "forward"', `Recentering in ${now}…`, 1.2); }
+  if (exitArm > 0) { exitArm -= rawDt; if (exitArm <= 0) { hudExit.setLabel('Exit'); hudExit.setSelected(false); } }
+  if (toastT > 0) { toastT -= rawDt; if (toastT <= 0) toastP.mesh.visible = false; }
+
+  // comfort frame tightens with speed
+  const fBase = state === 'lap' ? 0.95 : FRAME_BASE[S.frame];
+  frameMat.uniforms.uStrength.value = fBase === 0 ? 0 : Math.min(0.97, fBase + Math.min(0.35, riderVel / 10));
+  comfortFrame.visible = fBase > 0;
+
+  // only draw what is near (keeps the headset frame rate up)
+  cullTimer -= dt; if (cullTimer < 0) { cullTimer = 0.3; cullables.forEach(c => c.obj.visible = c.test(u)); }
+  updateParticles(dt, riderS, state === 'stop' || paused ? 0.9 : Math.max(0.9, riderVel * 1.08));
+  decorUpdates.forEach(d => { if (d.holder.visible) d.f(dt, ENV.uTime.value); });
+  guide.userData.update && guide.userData.update(dt, ENV.uTime.value);
+  if (myCell.visible) { myCell.position.y = -0.36 + Math.sin(ENV.uTime.value * 1.2) * 0.02; myCell.rotation.set(1.1 + Math.sin(ENV.uTime.value * 0.7) * 0.15, 0, ENV.uTime.value * 0.3); if (d0.colorByU) myCell.material.uniforms.uColor.value.copy(colorAtU(u, pcol)); }
+  audioTick(dt);
+
+  // automatic quality: if the headset can't hold frame rate, thin out the particles instead of stuttering
+  fpsAvg += (1 / Math.max(rawDt, 0.001) - fpsAvg) * 0.05;
+  if (adaptive && renderer.xr.isPresenting && quality > 0.3) { if (fpsAvg < 58) { slowT += rawDt; if (slowT > 4) { slowT = 0; quality = quality > 0.7 ? 0.6 : 0.3; applyQuality(); } } else slowT = 0; }
+  if (SHOW_FPS) { fpsT -= rawDt; if (fpsT < 0) { fpsT = 1; hudCenter.setLabel(Math.round(fpsAvg) + ' fps'); } }
+
+  // gaze / pointer picking with dwell
+  const useMouse = mouseActive && !renderer.xr.isPresenting;
+  const hit = pick(useMouse);
+  if (hit !== hovered) { if (hovered) hovered.setHover(false); hovered = hit; dwell = 0; dwellNeed = DWELL; exitNeedLeave = false; if (hovered) hovered.setHover(true); }
+  if (hovered && !useMouse) { dwell += rawDt; if (dwell >= dwellNeed) activate(hovered); }
+  reticleMat.uniforms.uProg.value = hovered ? Math.min(1, dwell / dwellNeed) : 0;
+  reticleMat.uniforms.uHover.value = hovered ? 1 : 0;
+  reticle.visible = renderer.xr.isPresenting || !mouseActive;
+
+  mapTimer -= dt; if (mapPanel.mesh.visible && mapTimer < 0) { mapTimer = 0.25; drawMap(u); }
+  renderer.render(scene, camera);
+});
+
+/* small hook for automated QA */
+window.__liv = { stops, hideUI() { uiAnchor.visible = false; reticle.scale.setScalar(0.0001); document.getElementById('back-btn').style.display = 'none'; },
+  jump(i) { riderS = stops[i].u * L; cullTimer = 0; arriveStop(i); }, at(u) { riderS = wrap(u) * L; cullTimer = 0; }, get state() { return state; }, get u() { return riderS / L; }, get fps() { return fpsAvg; },
+  settings: () => S, set(k, v) { S[k] = v; syncSettingsUI(); }, openSettings, togglePause, recenterNow, info: () => renderer.info.render,
+  seat: () => ({ q: seat.quaternion.toArray(), p: seat.position.toArray() }), showMap() { mapPanel.mesh.visible = true; drawMap(riderS / L); } };
